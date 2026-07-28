@@ -344,6 +344,67 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// [`git`], but handing stdout to `on_line` one line at a time instead of
+/// buffering the whole thing. Same invocation discipline (read-only, no
+/// prompts, no console flash); the difference is peak memory: `git diff HEAD`
+/// on a large working tree can print tens of megabytes, and
+/// [`Command::output`] allocates every byte of that before the caller sees the
+/// first line. Streaming keeps only the line in hand, so the parser's retained
+/// structure is the only thing that grows.
+///
+/// Lines arrive with their trailing `\n`/`\r` stripped. Invalid UTF-8 is
+/// replaced rather than fatal (the buffered helper drops the entire output on
+/// one bad byte); a diff of a latin-1 file should still list its hunks.
+///
+/// Returns `None` on a non-zero exit, a missing `git`, or a read error — the
+/// same "trust nothing" answer [`git`] gives, so callers keep one failure path.
+pub(crate) fn git_lines(cwd: &Path, args: &[&str], mut on_line: impl FnMut(&str)) -> Option<()> {
+    use std::io::{BufRead as _, BufReader};
+
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::core::proc::hide_console(&mut cmd).spawn().ok()?;
+    // Taken so the pipe closes when this scope ends: a `wait()` with the read
+    // end still open would deadlock if git had more to write than the pipe
+    // buffer holds.
+    let stdout = child.stdout.take()?;
+    // 64 KiB rather than the 8 KiB default: this reads megabytes a line at a
+    // time, and the per-refill syscall is the only thing streaming pays for
+    // over one big `read_to_end`.
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut buf = Vec::new();
+    let mut read_ok = true;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        // Borrows for valid UTF-8 (the overwhelmingly common case) — no
+        // allocation per line.
+        on_line(&String::from_utf8_lossy(&buf));
+    }
+    // Close the read end before waiting: on the error path git may still have
+    // output queued, and EPIPE is what makes it exit instead of blocking on a
+    // full pipe forever.
+    drop(reader);
+    let status = child.wait().ok()?;
+    (read_ok && status.success()).then_some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

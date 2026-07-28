@@ -24,10 +24,11 @@ use gpui_component::{
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::core::config::{Config, RightPanelTab};
 use crate::daemon::protocol::PaneProcs;
-use crate::terminal::git_diff::{self, DiffSnapshot};
+use crate::terminal::git_diff::DiffSnapshot;
 use crate::ui::app::{
     CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, Tty7App, tile_trailing_inset,
     tile_trailing_inset_sm,
@@ -52,10 +53,16 @@ pub(crate) struct RightPanelState {
     /// decide whether the cached snapshot is still about the right repository.
     pub(crate) diff_cwd: Option<PathBuf>,
     /// Last completed probe. `Some(None)` and `None` are different answers:
-    /// "probed, not a work tree" versus "never probed".
-    pub(crate) diff: Option<Option<DiffSnapshot>>,
-    /// A probe is in flight; keeps the render path from spawning a second one.
-    pub(crate) diff_loading: bool,
+    /// "probed, not a work tree" versus "never probed". Shared with the diff
+    /// overlay rather than a second copy of the same tree — see
+    /// [`Tty7App::spawn_shared_diff_probe`].
+    pub(crate) diff: Option<Option<Arc<DiffSnapshot>>>,
+    /// The cwd this panel is waiting on a probe for; keeps the render path from
+    /// spawning a second one. A path rather than a flag because the shared
+    /// probe (see [`Tty7App::spawn_shared_diff_probe`]) lands per cwd: the panel
+    /// has to know *which* answer clears its wait, or a probe for the repo it
+    /// just navigated away from would leave it stuck on "Loading…".
+    pub(crate) diff_pending: Option<PathBuf>,
     /// The pane `procs` describes, so a pane switch invalidates it rather than
     /// showing the previous pane's processes under the new pane's name.
     pub(crate) procs_pane: Option<u64>,
@@ -1108,7 +1115,7 @@ impl Tty7App {
             self.right_panel.diff_cwd = Some(cwd.clone());
             self.right_panel.diff = None;
             self.spawn_right_panel_diff(cwd.clone(), cx);
-        } else if self.right_panel.diff.is_none() && !self.right_panel.diff_loading {
+        } else if self.right_panel.diff.is_none() && self.right_panel.diff_pending.is_none() {
             // Nothing cached and nothing in flight: a probe for a previous cwd
             // landed after we had already moved on and dropped its result, so
             // no one is left to answer for this one. Without this the tab would
@@ -1250,31 +1257,19 @@ impl Tty7App {
         self.panel_scroll(inner, title)
     }
 
-    /// Off-thread `git diff` for the panel, mirroring the diff overlay's probe.
+    /// Off-thread `git diff` for the panel — the *same* probe the diff overlay
+    /// uses. This used to be its own `git_diff::probe` call keeping its own
+    /// `DiffSnapshot`, so a repo with both open generated, parsed and stored
+    /// its full diff twice (issue #239, finding 5). Now both go through
+    /// [`Tty7App::spawn_shared_diff_probe`], which dedupes by cwd and installs
+    /// one `Arc` into whoever is watching — including this panel, which is why
+    /// there is no result handler left here.
     fn spawn_right_panel_diff(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
-        if self.right_panel.diff_loading {
+        if self.right_panel.diff_pending.is_some() {
             return;
         }
-        self.right_panel.diff_loading = true;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn({
-                    let cwd = cwd.clone();
-                    async move { git_diff::probe(&cwd) }
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.right_panel.diff_loading = false;
-                // Drop the result if the panel moved on to another repo while we
-                // flew — otherwise a slow probe would overwrite a newer one.
-                if app.right_panel.diff_cwd.as_ref() == Some(&cwd) {
-                    app.right_panel.diff = Some(result);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.right_panel.diff_pending = Some(cwd.clone());
+        self.spawn_shared_diff_probe(cwd, cx);
     }
 
     /// Re-probe the Changes list when the shared status cache learned something
@@ -1289,7 +1284,7 @@ impl Tty7App {
     /// Comparing branch + totals first keeps the quiet case free, and re-probing
     /// in place leaves the rows on screen until the new snapshot lands.
     pub(crate) fn right_panel_refresh_changes(&mut self, cx: &mut Context<Self>) {
-        if self.right_panel.diff_loading {
+        if self.right_panel.diff_pending.is_some() {
             return;
         }
         let Some(cwd) = self.right_panel.diff_cwd.clone() else {
