@@ -5,6 +5,32 @@ All notable changes to tty7 are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The Files panel stopped flickering, and an idle window now stays idle** —
+  the file tree watches the repo root recursively, and every event it reported
+  did two things it should not have. A change to a directory the tree was
+  *showing* dropped that listing and re-read it, so the rows the user was
+  looking at blanked and came back a round trip later; under any churn at all —
+  a build writing into `target/`, a git command, a coding agent editing files —
+  that repeated every 200ms, which is what flicker is. And *every* event
+  repainted the whole window, including the overwhelming majority that named a
+  directory the tree has never listed and does not display: `.git` internals,
+  build output, `node_modules`. A window with nothing new to draw never reached
+  render idle. A change now marks the cached listing stale and leaves it on
+  screen until the fresh one lands, and only a change that actually reaches
+  something the tree holds — and actually comes back different — costs a frame.
+  Real changes still arrive at the same speed, minus the blank frame in the
+  middle. It also explains the reporter's two negative cases: an empty directory
+  and one whose only entries are hidden dotfiles have no rows to lose, so they
+  never flickered. Measured headlessly, counting window draws: five writes under
+  an unlisted directory cost 5 frames and now cost 0; five rewrites of a file in
+  a displayed directory cost 10 and now cost 0; and a directory being refreshed
+  showed 1 row mid-flight (the root, everything else gone) and now shows all 13.
+  (#243)
+
 ## [26.7.6] - 2026-07-28
 
 ### Added

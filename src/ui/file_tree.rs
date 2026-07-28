@@ -20,6 +20,26 @@
 //! therefore empty for one paint, which is what the cache miss costs and what
 //! every other editor does — far better than stalling the frame on a cold
 //! `.gitignore` chain or, for the search box, on a 2000-directory walk.
+//!
+//! A *refresh* is not a miss, and the difference is the whole of issue #243. The
+//! watcher is recursive over the repo root, so it reports every write anywhere
+//! underneath — `.git`, `target/`, `node_modules/` — and a change to a directory
+//! the tree is showing used to **drop** that listing and re-read it. Those are
+//! two separate costs, and both were paid:
+//!
+//! * The listing was gone for the round trip, so the rows the user was looking
+//!   at blanked and came back. Under any churn at all (a build, a git command,
+//!   an agent writing files) that repeats every [`REFRESH_DEBOUNCE`] — which is
+//!   what the reporter saw as flicker, and why an empty directory (or one whose
+//!   only entries are hidden dotfiles) does not flicker: it has no rows to lose.
+//! * Every event repainted the window, including the overwhelming majority that
+//!   touched a directory the tree has never listed and does not display. A
+//!   window with nothing to redraw never reached render idle.
+//!
+//! So an event now marks the cached listing *dirty* and leaves it on screen
+//! until the fresh one lands (see [`Loads`]), and only an event that actually
+//! reaches something cached repaints. A real change still shows up one round
+//! trip later — the same latency as before, minus the blank frame.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,7 +70,11 @@ const REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(2
 const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// One directory entry in a cached listing.
-#[derive(Clone)]
+///
+/// `PartialEq` so a refresh can tell "this directory changed" from "a file in it
+/// was rewritten": the watcher reports both, and only the first is worth a
+/// repaint.
+#[derive(Clone, PartialEq)]
 pub(crate) struct TreeEntry {
     pub name: String,
     pub path: PathBuf,
@@ -229,16 +253,29 @@ impl TreeLoader {
     }
 }
 
-/// Which directories have a background listing out, and which of those were
-/// invalidated while it flew. Two jobs: render re-asks for the same missing
-/// directory every frame until the answer lands, so `in_flight` keeps that from
-/// spawning a load per frame; and a watcher event landing mid-load would
-/// otherwise let the pre-change listing win the race, so `stale` makes the
-/// answer drop itself and the next render ask again.
+/// The load bookkeeping for the cached listings: which directories have a
+/// background `read_dir` out, which of those were superseded while it flew, and
+/// which cached listings a filesystem change has left out of date.
+///
+/// Three jobs:
+///
+/// * Render re-asks for the same missing directory every frame until the answer
+///   lands, so `in_flight` keeps that from spawning a load per frame.
+/// * A watcher event landing mid-load would otherwise let the pre-change listing
+///   win the race, so `stale` makes that answer drop itself.
+/// * A watcher event for a directory already on screen marks it `dirty` rather
+///   than dropping it, so the rows stay put while the fresh listing is read
+///   (issue #243). `dirty` is what makes the next render ask again even though
+///   the cache has an entry.
+///
+/// `dirty` only ever names directories that are cached or in flight — a mark for
+/// anything else would be a permanent entry per path the watcher ever mentioned,
+/// which for a recursive watch over a repo with a `target/` in it is unbounded.
 #[derive(Default)]
 struct Loads {
     in_flight: HashSet<PathBuf>,
     stale: HashSet<PathBuf>,
+    dirty: HashSet<PathBuf>,
 }
 
 impl Loads {
@@ -247,9 +284,21 @@ impl Loads {
         self.in_flight.insert(dir.to_path_buf())
     }
 
-    /// Record that a filesystem change superseded whatever is in flight for
-    /// `dir` (a no-op when nothing is).
+    /// Whether a load for `dir` is already out.
+    fn is_in_flight(&self, dir: &Path) -> bool {
+        self.in_flight.contains(dir)
+    }
+
+    /// Whether the cached listing for `dir` is out of date and wants re-reading.
+    fn is_dirty(&self, dir: &Path) -> bool {
+        self.dirty.contains(dir)
+    }
+
+    /// Record that a filesystem change reached `dir`: its listing wants
+    /// re-reading, and anything already in flight for it read the pre-change
+    /// directory and must not be installed.
     fn invalidate(&mut self, dir: &Path) {
+        self.dirty.insert(dir.to_path_buf());
         if self.in_flight.contains(dir) {
             self.stale.insert(dir.to_path_buf());
         }
@@ -258,13 +307,23 @@ impl Loads {
     /// Every in-flight answer is now stale — used when the whole cache goes.
     fn invalidate_all(&mut self) {
         self.stale.extend(self.in_flight.iter().cloned());
+        // The listings those marks were about are gone, so a miss (not a
+        // refresh) is what re-reads them.
+        self.dirty.clear();
     }
 
     /// Retire the load for `dir`: `true` when its answer is still current and
     /// may be cached, `false` when it must be thrown away.
+    ///
+    /// A current answer clears the dirty mark; a dropped one leaves it, so the
+    /// next render asks again — `stale` is only ever set alongside `dirty`.
     fn finish(&mut self, dir: &Path) -> bool {
         self.in_flight.remove(dir);
-        !self.stale.remove(dir)
+        if self.stale.remove(dir) {
+            return false;
+        }
+        self.dirty.remove(dir);
+        true
     }
 }
 
@@ -447,9 +506,14 @@ impl FileTreeState {
         }
     }
 
-    /// Spawn one directory listing, unless it's already cached or already out.
+    /// Spawn one directory listing, unless the cache already holds a current one
+    /// or a load for it is already out.
     fn request_load(&mut self, dir: PathBuf, root: PathBuf, cx: &mut Context<Tty7App>) {
-        if self.children.contains_key(&dir) || !self.loads.begin(&dir) {
+        // A cached listing a watcher event has since reached is *stale*, not
+        // absent: it is still what the tree renders, and this re-reads it
+        // underneath (see the `dirty` set on [`Loads`]).
+        let current = self.children.contains_key(&dir) && !self.loads.is_dirty(&dir);
+        if current || !self.loads.begin(&dir) {
             return;
         }
         let mut loader = self.loader();
@@ -465,16 +529,28 @@ impl FileTreeState {
                 })
                 .await;
             let _ = app.update(cx, |app, cx| {
-                if app.file_tree.loads.finish(&dir) {
-                    // The matchers ride along with the listing they justified:
-                    // dropping a stale answer drops them too, since a changed
-                    // `.gitignore` is one of the things that staled it.
-                    app.file_tree.gitignore.extend(gitignore);
-                    app.file_tree.children.insert(dir, entries);
+                let tree = &mut app.file_tree;
+                if !tree.loads.finish(&dir) {
+                    // A dropped answer needs a paint to re-request the load that
+                    // replaces it, so this one notify is not optional. The
+                    // matchers go with it: dropping a stale answer drops them
+                    // too, since a changed `.gitignore` is one of the things
+                    // that staled it.
+                    cx.notify();
+                    return;
                 }
-                // Notify either way — a dropped answer needs a paint to
-                // re-request the load that replaces it.
-                cx.notify();
+                tree.gitignore.extend(gitignore);
+                let changed = tree.children.get(&dir) != Some(&entries);
+                tree.children.insert(dir, entries);
+                // A refresh that read back exactly what was already on screen
+                // has nothing to show. The watcher reports file *contents*
+                // changing as readily as entries appearing, and a build writing
+                // into a directory the tree is displaying would otherwise
+                // repaint the window every `REFRESH_DEBOUNCE` to draw the same
+                // rows again (issue #243).
+                if changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -590,15 +666,42 @@ impl FileTreeState {
         }
     }
 
-    /// Drop cached listings after a filesystem change under `dir`.
-    fn invalidate_dir(&mut self, dir: &Path) {
-        self.children.remove(dir);
+    /// Mark the cached listing for `dir` out of date after a filesystem change
+    /// under it. Returns whether there was anything to mark.
+    ///
+    /// Deliberately *not* a `children.remove`: the listing is what the tree is
+    /// rendering right now, and taking it away blanks those rows until the
+    /// re-read lands a round trip later (issue #243). It stays until the fresh
+    /// one replaces it.
+    ///
+    /// The `false` return is the other half of that fix. A recursive watcher
+    /// over a repo root reports every write under it, and nearly all of them
+    /// name a directory the tree has never listed and does not show — `.git`
+    /// internals, build output, `node_modules`. There is nothing to re-read and
+    /// nothing to redraw for those, and saying so is what lets the window go
+    /// idle.
+    fn invalidate_dir(&mut self, dir: &Path) -> bool {
+        if !self.children.contains_key(dir) && !self.loads.is_in_flight(dir) {
+            return false;
+        }
         self.loads.invalidate(dir);
+        true
     }
 
-    /// Drop every listing and every compiled matcher — for the changes no
-    /// smaller invalidation covers: a `.gitignore` edit (its patterns reach any
-    /// depth below it) or a new root set.
+    /// Re-read every cached listing, keeping the rows on screen meanwhile — for
+    /// a `.gitignore` edit, whose patterns reach any depth below it and so can
+    /// restyle entries anywhere in the tree.
+    fn refresh_all(&mut self) {
+        self.gitignore.clear();
+        for dir in self.children.keys().cloned().collect::<Vec<_>>() {
+            self.loads.invalidate(&dir);
+        }
+        self.search.restart();
+    }
+
+    /// Drop every listing and every compiled matcher — for a new root set, where
+    /// the tree is about to show a different repository and there is nothing
+    /// worth keeping on screen.
     fn invalidate_all(&mut self) {
         self.children.clear();
         self.gitignore.clear();
@@ -695,29 +798,50 @@ impl Tty7App {
         }
     }
 
-    /// Watcher callback (debounced): drop affected listing caches so the next
-    /// render relists. A `.gitignore` change resets ignore state wholesale —
-    /// its patterns can affect any depth below it.
+    /// Watcher callback (debounced): mark the affected listings out of date and
+    /// re-read them, leaving what is on screen alone until the answers land. A
+    /// `.gitignore` change resets ignore state wholesale — its patterns can
+    /// affect any depth below it.
+    ///
+    /// Notably this does *not* repaint (issue #243). The watcher is recursive
+    /// over the repo root, so on any repo being worked in it fires every
+    /// [`REFRESH_DEBOUNCE`] for writes into `.git`, `target/` or `node_modules`
+    /// that the tree neither caches nor shows, and a `cx.notify()` here was a
+    /// full-window redraw for each of them — the tree asking to be redrawn
+    /// before it knew whether it had anything new to draw. The re-read's own
+    /// landing repaints, and only when the listing came back different.
     pub(crate) fn file_tree_apply_fs_events(
         &mut self,
         paths: &HashSet<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        // The caches are shared across tabs, so invalidate unconditionally —
-        // a hidden tab's stale listing would otherwise survive until reopened.
+        // The caches are shared across tabs, so mark unconditionally — a hidden
+        // tab's stale listing would otherwise survive until reopened. Only the
+        // re-read below is scoped to the active tab, and a hidden tab re-reads
+        // what it is holding when it comes back.
         let gitignore_touched = paths
             .iter()
             .any(|p| p.file_name().is_some_and(|n| n == ".gitignore"));
         if gitignore_touched {
-            self.file_tree.invalidate_all();
+            self.file_tree.refresh_all();
+            // The one case that does repaint on the event itself: `refresh_all`
+            // restarts the search, and only a paint re-walks it.
+            cx.notify();
         } else {
+            let mut touched = false;
             for p in paths {
                 if let Some(parent) = p.parent() {
-                    self.file_tree.invalidate_dir(parent);
+                    touched |= self.file_tree.invalidate_dir(parent);
                 }
                 // A changed dir itself (e.g. a mkdir) also invalidates its own
                 // listing if cached.
-                self.file_tree.invalidate_dir(p);
+                touched |= self.file_tree.invalidate_dir(p);
+            }
+            if !touched {
+                // Nothing the tree holds was reached, so there is nothing to
+                // re-read and nothing to redraw. This is the overwhelming
+                // majority of what a recursive watch over a repo root reports.
+                return;
             }
             // Deliberately *not* restarting the search here. Its results are
             // their own walk rather than a view over the listings just dropped,
@@ -730,8 +854,16 @@ impl Tty7App {
             // walk bows out before it ever reads a directory and the list stays
             // empty forever. A snapshot that's a few seconds old until the next
             // keystroke is the better failure.
+
+            // Re-read what was marked, here rather than on the next paint —
+            // see this function's doc comment for why waiting for one is what
+            // kept the window busy.
+            let (roots, expanded) = match self.tab_code() {
+                Some(code) => (code.roots.clone(), code.expanded.clone()),
+                None => return,
+            };
+            self.file_tree.request_loads(&roots, &expanded, cx);
         }
-        cx.notify();
     }
 
     fn file_tree_toggle_expand(&mut self, dir: &Path, cx: &mut Context<Self>) {
@@ -1519,8 +1651,13 @@ mod tests {
         assert!(!loads.begin(&dir), "a repaint must not spawn a second load");
         loads.invalidate(&dir);
         assert!(!loads.finish(&dir), "the stale answer is thrown away");
+        assert!(
+            loads.is_dirty(&dir),
+            "so the directory still wants re-reading"
+        );
         assert!(loads.begin(&dir), "and the next paint may ask again");
         assert!(loads.finish(&dir), "an untouched load installs its answer");
+        assert!(!loads.is_dirty(&dir), "which is what settles the directory");
     }
 
     // Invalidating a directory with nothing in flight must not poison the load
@@ -1612,5 +1749,338 @@ mod tests {
         let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["keep.log"], "ignored hits stay out of search");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+/// Issue #243, at the window: what a watcher event costs in frames, and what
+/// the rows do while the refresh it triggers is in flight.
+///
+/// These are measurements, not assertions about internals. gpui's test build
+/// redraws every dirty window from inside `flush_effects`, so a real (headless)
+/// window plus [`render_probe`](crate::ui::app::render_probe) counts exactly the
+/// frames the app asked for — which is the claim the issue makes, and the one
+/// thing about it that is platform-independent. See the module header for what
+/// the numbers were before the fix.
+#[cfg(all(test, unix))]
+mod render_idle_gpui_tests {
+    use super::*;
+    use crate::core::config::RightPanelTab;
+    use crate::ui::app::{render_probe, test_window};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    /// Draws a settle may legitimately spend before the count is read as a loop.
+    /// A repaint loop blows past this in well under a second, and it fails the
+    /// test rather than hanging it — the loop lives inside one `flush_effects`
+    /// call, which nothing outside it can interrupt.
+    const BUDGET: u64 = 200;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tty7-idle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A window with the right panel open on the Files tab, rooted at `root` and
+    /// settled: the first listing has landed and everything it woke has run.
+    fn files_panel_on(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (
+        Entity<Tty7App>,
+        VisualTestContext,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (app, mut vcx, pane) = test_window::harness_with_pane(cx);
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.right_panel_visible = true;
+            app.right_panel_tab = RightPanelTab::Files;
+            // Set directly rather than derived from the pane's cwd: the pane in
+            // this harness has no shell to report one, and the root is the
+            // subject of the test.
+            app.tab_code_mut_or_init().unwrap().roots = vec![root.to_path_buf()];
+            cx.notify();
+        });
+        vcx.background_executor.run_until_parked();
+        (app, vcx, pane)
+    }
+
+    /// What the tree would paint right now.
+    fn rows(app: &Entity<Tty7App>, vcx: &mut VisualTestContext) -> usize {
+        app.update_in(vcx, |app, _, _| {
+            let code = app.tab_code().expect("panel state");
+            app.file_tree
+                .visible_rows(&code.roots, &code.expanded)
+                .len()
+        })
+    }
+
+    /// Hand the app one debounced watcher batch, exactly as the watcher does.
+    fn fs_event(app: &Entity<Tty7App>, vcx: &mut VisualTestContext, path: &Path) {
+        app.update_in(vcx, |app, _, cx| {
+            app.file_tree_apply_fs_events(&HashSet::from([path.to_path_buf()]), cx);
+        });
+    }
+
+    /// Draws over a quiet interval — no input, no filesystem change. Anything
+    /// counted here is a frame the window asked for on its own.
+    fn draws_while_idle(vcx: &mut VisualTestContext) -> u64 {
+        render_probe::arm(BUDGET);
+        vcx.background_executor.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        vcx.background_executor.run_until_parked();
+        render_probe::draws()
+    }
+
+    /// The reporter's failing case and their two negative cases, measured the
+    /// same way. A settled window draws once and stops, whatever is in the tree.
+    #[gpui::test]
+    fn a_settled_files_panel_reaches_render_idle(cx: &mut TestAppContext) {
+        let root = scratch("settled");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        assert!(rows(&app, &mut vcx) > 1, "the tree listed nothing");
+        assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn a_settled_files_panel_on_an_empty_directory_reaches_render_idle(cx: &mut TestAppContext) {
+        let root = scratch("empty");
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        assert_eq!(rows(&app, &mut vcx), 1, "the root row and nothing else");
+        assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn a_settled_files_panel_on_hidden_only_content_reaches_render_idle(cx: &mut TestAppContext) {
+        let root = scratch("hidden");
+        std::fs::write(root.join(".hidden"), "").unwrap();
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        assert_eq!(rows(&app, &mut vcx), 1, "the dotfile is filtered out");
+        assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The window never went idle because the watcher is recursive over the repo
+    /// root: writes into `target/`, `node_modules/` or `.git/` all arrive here,
+    /// and every one of them used to repaint a window that had nothing new to
+    /// draw. Five such batches cost five full-window frames before the fix.
+    #[gpui::test]
+    fn a_change_the_tree_does_not_display_costs_no_frames(cx: &mut TestAppContext) {
+        let root = scratch("unlisted");
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        let before = rows(&app, &mut vcx);
+
+        render_probe::arm(BUDGET);
+        for n in 0..5 {
+            let path = root.join(format!("target/debug/artifact{n}.o"));
+            std::fs::write(&path, "").unwrap();
+            fs_event(&app, &mut vcx, &path);
+            vcx.background_executor.run_until_parked();
+        }
+        assert_eq!(render_probe::draws(), 0, "nothing on screen changed");
+        assert_eq!(rows(&app, &mut vcx), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same for a directory the tree *is* showing, when what changed is a
+    /// file's contents rather than the entries. A build writing a log into a
+    /// listed directory reports as loudly as one creating a file there.
+    #[gpui::test]
+    fn rewriting_a_file_in_a_displayed_directory_costs_no_frames(cx: &mut TestAppContext) {
+        let root = scratch("rewrite");
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        let before = rows(&app, &mut vcx);
+
+        render_probe::arm(BUDGET);
+        for n in 0..5 {
+            let path = root.join("file00.rs");
+            std::fs::write(&path, format!("line {n}")).unwrap();
+            fs_event(&app, &mut vcx, &path);
+            vcx.background_executor.run_until_parked();
+        }
+        assert_eq!(render_probe::draws(), 0, "the listing came back identical");
+        assert_eq!(rows(&app, &mut vcx), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The flicker itself. The refresh is a round trip through the background
+    /// executor, and the listing used to be *dropped* when the event landed, so
+    /// the frame in between painted a tree with every row gone. This is that
+    /// frame: what the panel would show with the refresh still in flight.
+    ///
+    /// It is also why an empty directory does not flicker — it has one row
+    /// before and one row after — which is the observation the explanation had
+    /// to account for.
+    #[gpui::test]
+    fn a_refresh_never_blanks_the_rows_it_is_refreshing(cx: &mut TestAppContext) {
+        let root = scratch("noblank");
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        let before = rows(&app, &mut vcx);
+        assert_eq!(before, 13, "12 files under the root row");
+
+        let added = root.join("new.rs");
+        std::fs::write(&added, "").unwrap();
+        fs_event(&app, &mut vcx, &added);
+        assert_eq!(
+            rows(&app, &mut vcx),
+            before,
+            "the rows must survive the refresh they triggered"
+        );
+
+        // And the change still arrives, which is the whole point of refreshing.
+        vcx.background_executor.run_until_parked();
+        assert_eq!(rows(&app, &mut vcx), before + 1, "the new file shows up");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Deletions too — the direction where keeping the old listing on screen
+    /// could plausibly have meant keeping a row for a file that is gone.
+    #[gpui::test]
+    fn a_deleted_file_leaves_the_panel(cx: &mut TestAppContext) {
+        let root = scratch("deleted");
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        let before = rows(&app, &mut vcx);
+
+        let gone = root.join("file00.rs");
+        std::fs::remove_file(&gone).unwrap();
+        fs_event(&app, &mut vcx, &gone);
+        vcx.background_executor.run_until_parked();
+        assert_eq!(rows(&app, &mut vcx), before - 1);
+        // And having caught up, the window goes quiet again.
+        assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `.gitignore` edit restyles entries at any depth, so it re-reads
+    /// everything — and must do that without emptying the panel either.
+    #[gpui::test]
+    fn a_gitignore_edit_refreshes_without_emptying_the_panel(cx: &mut TestAppContext) {
+        let root = scratch("gitignore");
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        let before = rows(&app, &mut vcx);
+
+        let ignore = root.join(".gitignore");
+        std::fs::write(&ignore, "file00.rs\n").unwrap();
+        fs_event(&app, &mut vcx, &ignore);
+        assert_eq!(rows(&app, &mut vcx), before, "rows stay while it re-reads");
+
+        vcx.background_executor.run_until_parked();
+        // Nothing appeared or disappeared — an ignored entry renders dimmed, not
+        // hidden — but the entry now carries the ignore mark it earned.
+        assert_eq!(rows(&app, &mut vcx), before);
+        let ignored = app.update_in(&mut vcx, |app, _, _| {
+            app.file_tree
+                .children
+                .get(&root)
+                .expect("root listed")
+                .iter()
+                .find(|e| e.name == "file00.rs")
+                .expect("the file is still there")
+                .ignored
+        });
+        assert!(ignored, "the new pattern reached the cached listing");
+        assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The dirty marks are keyed by path, and the watcher names paths without
+    /// limit — every object a build drops into `target/`. Recording a mark for
+    /// something the tree does not track would make that set grow forever.
+    #[gpui::test]
+    fn untracked_paths_leave_no_bookkeeping_behind(cx: &mut TestAppContext) {
+        let root = scratch("bookkeeping");
+        std::fs::write(root.join("main.rs"), "").unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+
+        for n in 0..50 {
+            let path = root.join(format!("target/debug/obj{n}.o"));
+            fs_event(&app, &mut vcx, &path);
+        }
+        vcx.background_executor.run_until_parked();
+        let marks = app.update_in(&mut vcx, |app, _, _| app.file_tree.loads.dirty.len());
+        assert_eq!(marks, 0, "nothing the tree holds was reached");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same claim once, through the real OS watcher rather than a synthetic
+    /// event: a file appears on disk, and the panel picks it up without ever
+    /// showing fewer rows than it started with — and for one real change, one
+    /// frame.
+    ///
+    /// Bounded-poll rather than deterministic, because the watcher is a real
+    /// thread outside the test executor (the same shape as the keybinding
+    /// tests' `wait_for_binding`).
+    #[gpui::test]
+    fn a_real_watcher_change_reaches_the_panel_without_blanking_it(cx: &mut TestAppContext) {
+        let root = scratch("watcher");
+        // macOS reports watcher paths through `/private/var` while the cache is
+        // keyed by the root as handed in, and the two never meet. That mismatch
+        // is real and separate from this fix; canonicalizing keeps this test
+        // about the refresh.
+        let root = std::fs::canonicalize(&root).unwrap();
+        for n in 0..6 {
+            std::fs::write(root.join(format!("f{n}.rs")), "").unwrap();
+        }
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        app.update_in(&mut vcx, |app, _, _| {
+            // The real recursive watcher, exactly as `file_tree_refresh_roots`
+            // builds it.
+            app.file_tree
+                .rebuild_watcher(&HashSet::from([root.clone()]));
+        });
+        vcx.background_executor.run_until_parked();
+        let before = rows(&app, &mut vcx);
+        assert_eq!(before, 7, "6 files under the root row");
+
+        render_probe::arm(BUDGET);
+        std::fs::write(root.join("appeared.rs"), "").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut fewest = before;
+        loop {
+            vcx.background_executor.run_until_parked();
+            // The watcher's debounce is a timer on the test executor.
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            vcx.background_executor.run_until_parked();
+            let now = rows(&app, &mut vcx);
+            fewest = fewest.min(now);
+            if now == before + 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher never delivered the new file (rows={now})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(fewest, before, "the panel emptied at some point");
+        assert_eq!(render_probe::draws(), 1, "one change, one frame");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
