@@ -886,7 +886,7 @@ impl Tty7App {
                 return;
             }
             // Deliberately *not* restarting the search here. Its results are
-            // their own walk rather than a view over the listings just dropped,
+            // their own walk rather than a view over the listings just marked,
             // so they do go stale — but restarting on every event batch starves
             // the walk outright: this callback fires roughly every
             // `REFRESH_DEBOUNCE`, and a restart bumps the generation that the
