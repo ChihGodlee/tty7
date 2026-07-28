@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   render idle. A change now marks the cached listing stale and leaves it on
   screen until the fresh one lands, and only a change that actually reaches
   something the tree holds — and actually comes back different — costs a frame.
+  That includes `.gitignore` edits, which do re-read the whole tree and do
+  repaint, but only when the file governs a directory the tree is showing or
+  loading: the one an `npm install` unpacks into each package under
+  `node_modules` reaches nothing on screen and now costs nothing.
   Real changes still arrive at the same speed, minus the blank frame in the
   middle. It also explains the reporter's two negative cases: an empty directory
   and one whose only entries are hidden dotfiles have no rows to lose, so they

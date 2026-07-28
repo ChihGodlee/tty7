@@ -688,12 +688,47 @@ impl FileTreeState {
         true
     }
 
+    /// Every directory the tree holds a listing for or has a load out for.
+    /// These are the only paths a refresh may mark: a mark for anything else
+    /// would be a permanent entry per path the watcher ever named (see
+    /// [`Loads`]).
+    fn tracked_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.children
+            .keys()
+            .chain(self.loads.in_flight.iter())
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether a `.gitignore` at `path` can reach anything the tree holds. Its
+    /// patterns govern its own directory and everything below it and nothing
+    /// else, so the question is whether some tracked directory sits under that
+    /// one — which the repo root's own `.gitignore`, and any inside a displayed
+    /// directory, trivially satisfies.
+    ///
+    /// The recursive watch reports plenty that cannot: an `npm install` unpacks
+    /// a `.gitignore` per package into a `node_modules` the tree has never
+    /// listed, and refreshing the world for each of those is the same wasted
+    /// frame per batch that issue #243 is about.
+    fn gitignore_reaches_tree(&self, path: &Path) -> bool {
+        let Some(dir) = path.parent() else {
+            return false;
+        };
+        self.tracked_dirs().any(|d| d.starts_with(dir))
+    }
+
     /// Re-read every cached listing, keeping the rows on screen meanwhile — for
     /// a `.gitignore` edit, whose patterns reach any depth below it and so can
     /// restyle entries anywhere in the tree.
+    ///
+    /// In-flight loads are marked alongside the cached ones. An answer already
+    /// out was read under the pre-edit matchers, and installing it would put
+    /// them back in the cache the clear above just emptied — from where every
+    /// later load would clone them. `invalidate` stales what it finds in
+    /// flight, so those answers drop themselves instead.
     fn refresh_all(&mut self) {
         self.gitignore.clear();
-        for dir in self.children.keys().cloned().collect::<Vec<_>>() {
+        let dirs: Vec<PathBuf> = self.tracked_dirs().map(Path::to_path_buf).collect();
+        for dir in dirs {
             self.loads.invalidate(&dir);
         }
         self.search.restart();
@@ -800,8 +835,8 @@ impl Tty7App {
 
     /// Watcher callback (debounced): mark the affected listings out of date and
     /// re-read them, leaving what is on screen alone until the answers land. A
-    /// `.gitignore` change resets ignore state wholesale — its patterns can
-    /// affect any depth below it.
+    /// `.gitignore` change that can reach the tree resets ignore state
+    /// wholesale — its patterns can affect any depth below it.
     ///
     /// Notably this does *not* repaint (issue #243). The watcher is recursive
     /// over the repo root, so on any repo being worked in it fires every
@@ -810,6 +845,12 @@ impl Tty7App {
     /// full-window redraw for each of them — the tree asking to be redrawn
     /// before it knew whether it had anything new to draw. The re-read's own
     /// landing repaints, and only when the listing came back different.
+    ///
+    /// The one exception is a `.gitignore` that governs a directory the tree
+    /// holds, which repaints on the event itself. That is scoped the same way
+    /// as everything else here: a `.gitignore` under a directory the tree has
+    /// never listed reaches nothing on screen and takes the ordinary path,
+    /// where it costs no frame.
     pub(crate) fn file_tree_apply_fs_events(
         &mut self,
         paths: &HashSet<PathBuf>,
@@ -819,9 +860,10 @@ impl Tty7App {
         // tab's stale listing would otherwise survive until reopened. Only the
         // re-read below is scoped to the active tab, and a hidden tab re-reads
         // what it is holding when it comes back.
-        let gitignore_touched = paths
-            .iter()
-            .any(|p| p.file_name().is_some_and(|n| n == ".gitignore"));
+        let gitignore_touched = paths.iter().any(|p| {
+            p.file_name().is_some_and(|n| n == ".gitignore")
+                && self.file_tree.gitignore_reaches_tree(p)
+        });
         if gitignore_touched {
             self.file_tree.refresh_all();
             // The one case that does repaint on the event itself: `refresh_all`
@@ -2004,6 +2046,79 @@ mod render_idle_gpui_tests {
         });
         assert!(ignored, "the new pattern reached the cached listing");
         assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same edit, arriving while a listing is still in flight. That answer
+    /// was read under the pre-edit matchers and carries them back to the UI
+    /// thread's cache, from where every later load would clone them — so the
+    /// wrong ignore state would outlive the directory that earned it. The
+    /// refresh has to reach the in-flight load, not just the cached ones.
+    #[gpui::test]
+    fn a_gitignore_edit_mid_load_does_not_install_the_pre_edit_matchers(cx: &mut TestAppContext) {
+        let root = scratch("gitignore-inflight");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("note.log"), "").unwrap();
+        std::fs::write(src.join("main.rs"), "").unwrap();
+        // Empty to start, so the matcher the root's listing compiles and caches
+        // is the one that ignores nothing.
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+
+        // What render does with a freshly expanded directory — and then nothing,
+        // because the point is an answer that is still out when the edit lands.
+        app.update_in(&mut vcx, |app, _, cx| {
+            let code = app.tab_code_mut_or_init().expect("panel state");
+            code.expanded.insert(src.clone());
+            let (roots, expanded) = (code.roots.clone(), code.expanded.clone());
+            app.file_tree.request_loads(&roots, &expanded, cx);
+        });
+
+        let ignore = root.join(".gitignore");
+        std::fs::write(&ignore, "*.log\n").unwrap();
+        fs_event(&app, &mut vcx, &ignore);
+        vcx.background_executor.run_until_parked();
+
+        let ignored = app.update_in(&mut vcx, |app, _, _| {
+            app.file_tree
+                .children
+                .get(&src)
+                .expect("the expanded directory listed")
+                .iter()
+                .find(|e| e.name == "note.log")
+                .expect("the file is still there")
+                .ignored
+        });
+        assert!(ignored, "the in-flight answer predates the new pattern");
+        assert_eq!(draws_while_idle(&mut vcx), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `.gitignore` the tree can never be showing anything under — one per
+    /// package, which is what an `npm install` writes. Its patterns reach
+    /// nothing on screen, so refreshing the world for it would be the same
+    /// wasted frame per batch as any other unlisted write.
+    #[gpui::test]
+    fn a_gitignore_under_an_unlisted_directory_costs_no_frames(cx: &mut TestAppContext) {
+        let root = scratch("gitignore-unlisted");
+        for n in 0..12 {
+            std::fs::write(root.join(format!("file{n:02}.rs")), "").unwrap();
+        }
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        let (app, mut vcx, _pane) = files_panel_on(cx, &root);
+        let before = rows(&app, &mut vcx);
+
+        render_probe::arm(BUDGET);
+        let ignore = root.join("node_modules/pkg/.gitignore");
+        std::fs::write(&ignore, "dist\n").unwrap();
+        fs_event(&app, &mut vcx, &ignore);
+        vcx.background_executor.run_until_parked();
+
+        assert_eq!(render_probe::draws(), 0, "nothing on screen is under it");
+        let marks = app.update_in(&mut vcx, |app, _, _| app.file_tree.loads.dirty.len());
+        assert_eq!(marks, 0, "and nothing the tree holds was marked");
+        assert_eq!(rows(&app, &mut vcx), before);
         let _ = std::fs::remove_dir_all(&root);
     }
 
